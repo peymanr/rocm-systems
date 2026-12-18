@@ -14,6 +14,7 @@
 #include "algorithms/dda/dda_init_detail.h"
 #include "algorithms/dda/ipc/ipc_mem_handler.h"
 #include "bootstrap.h"
+#include "param.h"
 
 #include <cuda_runtime.h>
 
@@ -23,6 +24,9 @@
 using nccl_dda_detail::DdaIpcBarrierState;
 using nccl_dda_detail::ddaMaxNBlocksForScratch;
 using nccl_dda_detail::kDdaNranks;
+
+// Bytes of the single-node DDA IPC scratch per communicator: unset (-1) DDA_IPC_BUFFER_SIZE, 0 off (no DDA IPC).
+RCCL_PARAM(DdaIpcBufferSize, "DDA_IPC_BUFFER_SIZE", -1);
 
 #define HIP_CALL(cmd) \
   do { \
@@ -87,8 +91,14 @@ ncclResult_t ncclDdaIpcCommInit(ncclComm* comm) {
     }
   }
 
-  size_t bytes = DDA_IPC_BUFFER_SIZE;
+  // Every rank allocates the smallest size any rank asks for (RCCL_DDA_IPC_BUFFER_SIZE), so they agree on
+  // ddaScratchBytes and with it on which messages take DDA.
+  std::vector<uint64_t> requested(kDdaNranks, 0);
+  requested[comm->rank] = nccl_dda_detail::ddaIpcScratchRequestBytes(rcclParamDdaIpcBufferSize());
+  NCCLCHECK(bootstrapAllGather(comm->bootstrap, requested.data(), sizeof(uint64_t)));
+  size_t bytes = nccl_dda_detail::ddaIpcAgreedScratchBytes(requested.data(), kDdaNranks);
   if (bytes == 0) {
+    INFO(NCCL_INIT, "ncclDdaIpcCommInit: RCCL_DDA_IPC_BUFFER_SIZE=0 on a rank, skipping DDA IPC");
     return ncclSuccess;
   }
 

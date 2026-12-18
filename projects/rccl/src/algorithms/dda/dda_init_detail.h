@@ -11,6 +11,7 @@
 #include "algorithms/dda/fabric/fabric_gpu_barrier.h"
 #include "algorithms/dda/ipc/ipc_gpu_barrier.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -18,7 +19,8 @@
 #include <new>
 
 #define DDA_IPC_MAXBLOCKS 24
-#define DDA_IPC_BUFFER_SIZE 268435456
+// Default size of the single-node DDA IPC scratch (RCCL_DDA_IPC_BUFFER_SIZE unset).
+#define DDA_IPC_BUFFER_SIZE 134217728  // 128 MiB: the largest DDA IPC limit in the gfx950 and gfx942 tables
 
 #define DDA_FABRIC_MAXBLOCKS 256
 
@@ -74,6 +76,23 @@ inline size_t ddaFabricScratchSizing(int nRanks, int64_t overrideBytes, int64_t 
   if (ll128Floor > bytes) bytes = ll128Floor;
 
   return bytes;
+}
+
+// RCCL_DDA_IPC_BUFFER_SIZE: the bytes this rank asks for. Negative (unset) is DDA_IPC_BUFFER_SIZE, 0 turns the DDA IPC
+// path off, and any other value is rounded up to kDdaIpcBufferAlign.
+constexpr size_t kDdaIpcBufferAlign = 4096;
+inline size_t ddaIpcScratchRequestBytes(int64_t param) {
+  if (param < 0) return DDA_IPC_BUFFER_SIZE;
+  const size_t want = static_cast<size_t>(param);
+  return (want + kDdaIpcBufferAlign - 1) / kDdaIpcBufferAlign * kDdaIpcBufferAlign;
+}
+
+// The size every rank allocates: the smallest request. Eligibility compares a message with ddaScratchBytes, so the
+// ranks must agree on it, or one rank takes DDA while another does not and both hang.
+inline size_t ddaIpcAgreedScratchBytes(const uint64_t* requests, int nRanks) {
+  uint64_t bytes = nRanks > 0 ? requests[0] : 0;
+  for (int r = 1; r < nRanks; ++r) bytes = std::min(bytes, requests[r]);
+  return static_cast<size_t>(bytes);
 }
 
 // Per-comm IPC barrier state stored in ncclComm::ddaIpcBarrierState.
